@@ -1,17 +1,5 @@
 {
   "hooks": {
-    "PostCompact": [
-      {
-        "hooks": [
-          {
-            "command": "bd codex-hook PostCompact",
-            "statusMessage": "Scheduling Beads context refresh",
-            "type": "command"
-          }
-        ],
-        "matcher": "manual|auto"
-      }
-    ],
     "PreCompact": [
       {
         "hooks": [
@@ -33,15 +21,62 @@
             "type": "command"
           }
         ],
-        "matcher": "startup|resume|clear"
+        "matcher": "startup|resume|clear|compact|fork"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Agent|collaborationspawn_agent)$",
+        "hooks": [
+          {
+            "command": "d=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)\"; test -n \"$d\" || exit 0; s=\"${d%/.git}/.codex/scripts/run_codex_bead_hooks.sh\"; test -f \"$s\" || exit 0; exec bash \"$s\" PreToolUse",
+            "statusMessage": "Recording a pending acceptance run",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Agent|collaborationspawn_agent)$",
+        "hooks": [
+          {
+            "command": "d=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)\"; test -n \"$d\" || exit 0; s=\"${d%/.git}/.codex/scripts/run_codex_bead_hooks.sh\"; test -f \"$s\" || exit 0; exec bash \"$s\" PostToolUse",
+            "statusMessage": "Labeling the bead for a launched review agent",
+            "type": "command"
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
-            "command": "bd codex-hook UserPromptSubmit",
-            "statusMessage": "Refreshing Beads context",
+            "command": "d=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)\"; test -n \"$d\" || exit 0; s=\"${d%/.git}/.codex/scripts/run_codex_bead_hooks.sh\"; test -f \"$s\" || exit 0; exec bash \"$s\" UserPromptSubmit",
+            "statusMessage": "Refreshing Beads context and workflow status",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "d=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)\"; test -n \"$d\" || exit 0; s=\"${d%/.git}/.codex/scripts/run_codex_bead_hooks.sh\"; test -f \"$s\" || exit 0; exec bash \"$s\" Stop",
+            "statusMessage": "Resolving pending bead labels",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "acceptance-verifier$",
+        "hooks": [
+          {
+            "command": "d=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)\"; test -n \"$d\" || exit 0; s=\"${d%/.git}/.codex/scripts/run_codex_bead_hooks.sh\"; test -f \"$s\" || exit 0; exec bash \"$s\" SubagentStop",
+            "statusMessage": "Checking for a missing acceptance report",
             "type": "command"
           }
         ]

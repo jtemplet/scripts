@@ -83,3 +83,6 @@ bd.db
 dolt
 dolt-wal
 dolt-shm
+
+# Beads writes this audit log locally.
+interactions.jsonl
