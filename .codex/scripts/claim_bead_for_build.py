@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Decide whether /build may claim a bead, and carry out that decision.
+"""Decide whether tadw:implement may claim a bead, and carry out that decision.
 
 Also list the bead ids a skill invocation might be acting on, for the label
 script to probe (the `candidates` subcommand, at the foot of this docstring).
 
-label_bead_on_skill_invocation.sh calls this once per /build, with the hook
-payload on stdin:
+label_bead_on_skill_invocation.sh calls this once per tadw:implement, with the
+hook payload on stdin:
 
     python3 claim_bead_for_build.py claim <bead-id> <status> <assignee> [<issue-type>]
 
@@ -18,16 +18,26 @@ and the exit status is the one the bash claim_bead always returned:
 
     0  this session holds the bead, or its status was left alone
     1  bd failed, so the skill runs without a claim
-    2  /build must not run: another holder has the bead, or it is a container
+    2  tadw:implement must not run: another holder has the bead, or it is a
+       container
 
 Usage errors exit 1, never 2, so a broken call can never refuse a build.
 
 WHY THE CLAIM IS PER SESSION. Every session used to claim as git user.name, so
 a bead held by a second window read as "yours", and outrigger claimed with no
-assignee at all, which read as "nobody's". Both let /build start duplicate work
-on 2026-09-28. So the claim is made under `<user.name> (session <id>)`, and an
+assignee at all, which read as "nobody's". Both let tadw:implement start
+duplicate work on 2026-09-28. So the claim is made under `<user.name> (session <id>)`, and an
 in_progress bead is refused unless its assignee is this session's actor, an
 empty assignee included.
+
+WHY AN EARLIER SESSION OF THIS PROCESS IS TAKEN OVER. /clear starts a new
+session_id in the same Claude process, so the claim the session before it made
+read as another holder's, and tadw:implement refused the terminal's own bead on
+2026-11-03 (tadw-2f96). Claude Code passes every hook its process id as
+CLAUDE_PID, so each claim records its actor under that id in
+<git-common-dir>/bead-claim-sessions/<CLAUDE_PID>. A claim under an actor listed
+there is taken over with --if-assignee, as the bare user.name claim is. A
+session in another live terminal has another process id, so it is still refused.
 
 A payload with no session_id keeps the old behavior: bd claims as git user.name
 and no in_progress bead is refused, since one session cannot be told from
@@ -35,14 +45,14 @@ another.
 
 WHY OUTRIGGER'S OWN CLAIM IS HELD. Outrigger claims a bead under its own actor
 before it starts a session to build it, and that session's actor is new, so
-the rule above refused outrigger's /build four times on 2026-10-11. Outrigger
+the rule above refused outrigger's tadw:implement four times on 2026-10-11. Outrigger
 starts the session with BEADS_ACTOR and OUTRIGGER_BEAD_ID, and a bead matching
 both is already held. No claim is written over it: bd refuses to close a bead
 assigned to another actor, so a rewritten assignee would break outrigger's own
 close.
 
 WHY A CONTAINER IS REFUSED HERE. An epic or a milestone groups other beads and
-holds no work of its own. The hook claims before the feature-development skill
+holds no work of its own. The hook claims before the implement skill
 reads the bead, so a guard in the skill alone runs after the container's status
 and assignee have already changed. The refusal needs no session, so it holds
 for every payload.
@@ -73,6 +83,7 @@ import subprocess
 import sys
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 EXIT_HELD = 0
 EXIT_FAILED = 1
@@ -90,6 +101,10 @@ CONTAINER_TYPES = frozenset({"epic", "milestone"})
 
 # Eight characters tell concurrent sessions apart and keep `bd show` readable.
 SESSION_PART_LENGTH = 8
+
+# Under <git-common-dir>: one JSON file per Claude process id, listing the
+# actors that process has run tadw:implement under.
+PROCESS_SESSIONS_DIRECTORY = "bead-claim-sessions"
 
 # The session part lands in the tracker as an assignee, so anything but
 # letters, digits and hyphens is dropped.
@@ -129,7 +144,7 @@ class Decision(enum.Enum):
 
 @dataclass(frozen=True)
 class Bead:
-    """What `bd show` reported about the bead /build was asked to start."""
+    """What `bd show` reported about the bead tadw:implement was asked to start."""
 
     id: str
     status: str
@@ -161,11 +176,16 @@ class OutriggerClaim:
 
 @dataclass(frozen=True)
 class Claimant:
-    """Who is asking: the per-session actor, the bare git user.name, and any outrigger claim."""
+    """Who is asking: the per-session actor, the bare git user.name, and any outrigger claim.
+
+    `earlier_actors` are the actors of the sessions this Claude process ran
+    before the current one, which /clear leaves behind.
+    """
 
     actor: str
     owner: str
     outrigger: OutriggerClaim
+    earlier_actors: frozenset[str] = frozenset()
 
     def already_holds(self, bead: Bead) -> bool:
         if self.outrigger.holds(bead):
@@ -173,13 +193,14 @@ class Claimant:
         return bool(self.actor) and bead.status == "in_progress" and bead.assignee == self.actor
 
     def may_adopt(self, bead: Bead) -> bool:
+        adoptable = bead.status in ("open", "in_progress")
+        return bool(self.actor) and adoptable and self._owns_claim_of(bead)
+
+    def _owns_claim_of(self, bead: Bead) -> bool:
         # `bd update <id> --claim`, the start /triage-beads prints, records the
         # bare user.name, so that claim is the person's own to take over.
-        return (
-            bool(self.actor and self.owner)
-            and bead.assignee == self.owner
-            and bead.status in ("open", "in_progress")
-        )
+        by_owner = bool(self.owner) and bead.assignee == self.owner
+        return by_owner or bead.assignee in self.earlier_actors
 
 
 @dataclass(frozen=True)
@@ -197,15 +218,15 @@ class ClaimResult:
 
 
 def decide_claim(bead: Bead, claimant: Claimant) -> Decision:
-    """Pick what /build does with a bead, from its status, its assignee, and who is asking."""
+    """Pick what tadw:implement does with a bead, from its status, assignee, and claimant."""
     if claimant.already_holds(bead):
         return Decision.ALREADY_HELD
     if claimant.may_adopt(bead):
         return Decision.ADOPT
     if bead.status == "in_progress" and claimant.actor:
         return Decision.REFUSE
-    # A closed bead must not silently reopen because someone ran /build to
-    # re-read a spec.
+    # A closed bead must not silently reopen because someone ran tadw:implement
+    # to re-read a spec.
     if bead.status != "open":
         return Decision.LEAVE_ALONE
     return Decision.CLAIM
@@ -234,11 +255,11 @@ class BdTracker:
     def claim(self, bead_id: str, actor: str) -> bool:
         # --claim is atomic, so of two sessions racing for one open bead exactly
         # one wins. It is idempotent when the claim is already this actor's, so
-        # two events firing for one /build is safe.
+        # two events firing for one tadw:implement is safe.
         actor_flags = ["--actor", actor] if actor else []
         return self._run(["update", bead_id, "--claim", *actor_flags]) == 0
 
-    def adopt(self, bead_id: str, owner: str, actor: str) -> int:
+    def adopt(self, bead_id: str, previous: str, actor: str) -> int:
         # --if-assignee makes the takeover a compare-and-set: of two sessions
         # adopting one claim, exactly one wins.
         return self._run(
@@ -246,7 +267,7 @@ class BdTracker:
                 "update",
                 bead_id,
                 "--if-assignee",
-                owner,
+                previous,
                 "--assignee",
                 actor,
                 "--status",
@@ -289,16 +310,16 @@ def run_claim(bead: Bead, claimant: Claimant, tracker) -> ClaimResult:
         return _refuse_container(bead)
     decision = decide_claim(bead, claimant)
     if decision is Decision.ADOPT:
-        return _adopt(bead.id, claimant, tracker)
+        return _adopt(bead, claimant.actor, tracker)
     if decision is Decision.CLAIM:
         return _claim(bead.id, claimant.actor, tracker)
     return _without_writing(decision, bead, claimant)
 
 
 def _refuse_container(bead: Bead) -> ClaimResult:
-    log(f"{bead.id} is of type {bead.issue_type}, a container; refusing /build")
+    log(f"{bead.id} is of type {bead.issue_type}, a container; refusing /tadw:implement")
     reason = (
-        f"/build refused: {bead.id} is of type {bead.issue_type}, a container that "
+        f"/tadw:implement refused: {bead.id} is of type {bead.issue_type}, a container that "
         "groups other beads and holds no work of its own. Nothing was claimed or changed. "
         f"Run `bd list --parent {bead.id}` and build one of its children instead."
     )
@@ -307,9 +328,9 @@ def _refuse_container(bead: Bead) -> ClaimResult:
 
 def _refuse_holder(bead_id: str, detail: str) -> ClaimResult:
     reason = (
-        f"/build refused: {bead_id} is already being worked ({detail}). Another session or "
-        "outrigger may be building it right now. If that work is abandoned, release it with "
-        f"`bd unclaim {bead_id} --force`, then run /build again."
+        f"/tadw:implement refused: {bead_id} is already being worked ({detail}). Another "
+        "session or outrigger may be building it right now. If that work is abandoned, release "
+        f"it with `bd unclaim {bead_id} --force`, then run /tadw:implement again."
     )
     return ClaimResult(EXIT_REFUSED, f"REFUSED, {detail}", reason)
 
@@ -323,7 +344,7 @@ def _without_writing(decision: Decision, bead: Bead, claimant: Claimant) -> Clai
 
 
 def _already_held(bead: Bead, claimant: Claimant) -> ClaimResult:
-    # The log is the one record of whether outrigger or a person started this /build.
+    # The log is the one record of whether outrigger or a person started this tadw:implement.
     holder = "outrigger" if claimant.outrigger.holds(bead) else "this session"
     log(f"{bead.id} is already held by {holder} ({bead.assignee})")
     return ClaimResult(EXIT_HELD, f"already held by {holder}", holder=bead.assignee)
@@ -331,7 +352,7 @@ def _already_held(bead: Bead, claimant: Claimant) -> ClaimResult:
 
 def _refuse_in_progress(bead: Bead) -> ClaimResult:
     holder = bead.assignee or "no assignee"
-    log(f"{bead.id} is in_progress under {holder}; refusing /build")
+    log(f"{bead.id} is in_progress under {holder}; refusing /tadw:implement")
     return _refuse_holder(bead.id, f"in_progress under {holder}")
 
 
@@ -354,39 +375,39 @@ def _failed_claim(bead_id: str, actor: str, tracker) -> ClaimResult:
     # and a fresh read tells them apart: a lost race leaves another assignee.
     holder = tracker.assignee(bead_id)
     if actor and holder and holder != actor:
-        log(f"{bead_id} was claimed by {holder} first; refusing /build")
+        log(f"{bead_id} was claimed by {holder} first; refusing /tadw:implement")
         return _refuse_holder(bead_id, f"claimed first by {holder}")
     log(f"bd update {bead_id} --claim failed")
     return ClaimResult(EXIT_FAILED, "FAILED to claim in_progress")
 
 
-def _adopt(bead_id: str, claimant: Claimant, tracker) -> ClaimResult:
-    owner, actor = claimant.owner, claimant.actor
-    rc = tracker.adopt(bead_id, owner, actor)
+def _adopt(bead: Bead, actor: str, tracker) -> ClaimResult:
+    bead_id, previous = bead.id, bead.assignee
+    rc = tracker.adopt(bead_id, previous, actor)
     if rc == 0:
-        log(f"adopted {bead_id} from {owner} as {actor}, now in_progress")
+        log(f"adopted {bead_id} from {previous} as {actor}, now in_progress")
         return ClaimResult(
-            EXIT_HELD, f"claimed in_progress as {actor}, adopted from {owner}", holder=actor
+            EXIT_HELD, f"claimed in_progress as {actor}, adopted from {previous}", holder=actor
         )
     if rc == BD_PRECONDITION_MISMATCH:
         return _lost_adoption(bead_id, tracker)
     log(f"bd update {bead_id} --if-assignee failed")
-    return ClaimResult(EXIT_FAILED, f"FAILED to adopt the claim under {owner}")
+    return ClaimResult(EXIT_FAILED, f"FAILED to adopt the claim under {previous}")
 
 
 def _lost_adoption(bead_id: str, tracker) -> ClaimResult:
     holder = tracker.assignee(bead_id) or "another session"
-    log(f"{bead_id} was adopted by {holder} first; refusing /build")
+    log(f"{bead_id} was adopted by {holder} first; refusing /tadw:implement")
     return _refuse_holder(bead_id, f"claimed first by {holder}")
 
 
 def refusal_output(event: str, reason: str) -> dict | None:
-    """Stop /build before it starts, in the shape each event accepts.
+    """Stop tadw:implement before it starts, in the shape each event accepts.
 
     A UserPromptSubmit block discards the prompt and shows the reason to the
     person; a PreToolUse deny shows it to Claude instead of running the skill.
-    Codex's runner discards this stdout, so there the refusal is the unmade
-    claim plus the feature-development skill's own guard.
+    Codex's runner merges this refusal with the context refresh into one
+    response, preserving the block decision and its reason.
     """
     if event == "UserPromptSubmit":
         return {"decision": "block", "reason": reason}
@@ -404,7 +425,7 @@ def refusal_output(event: str, reason: str) -> dict | None:
 def announcement_output(event: str, bead_id: str, actor: str) -> dict | None:
     """Tell the run which bead this session holds.
 
-    The feature-development guard reads this line: without it, an in_progress
+    The implement skill's guard reads this line: without it, an in_progress
     bead is one the run must not assume is its own.
     """
     if not actor:
@@ -433,6 +454,72 @@ def bead_field(show_json: str, field: str) -> str:
         parsed = parsed[0] if parsed else {}
     value = parsed.get(field) if isinstance(parsed, dict) else None
     return value if isinstance(value, str) else ""
+
+
+class ProcessSessions:
+    """The actors one Claude process has run tadw:implement under, kept in one file.
+
+    /clear starts a new session_id in the same process, and Claude Code passes
+    every hook that process's id as CLAUDE_PID. So a claim made under an actor
+    listed in this process's file is still this terminal's work. The system
+    reuses a process id only after its first process has exited, so a reused id
+    hands over only the claims of sessions that are gone.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def earlier_actors(self, actor: str) -> frozenset[str]:
+        return frozenset(self._actors()) - {actor}
+
+    def remember(self, actor: str) -> None:
+        actors = self._actors()
+        if actor not in actors:
+            self._write([*actors, actor])
+
+    def _actors(self) -> list[str]:
+        return [actor for actor in self._stored_list() if isinstance(actor, str)]
+
+    def _stored_list(self) -> list:
+        try:
+            text = self.path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    def _write(self, actors: list[str]) -> None:
+        try:
+            self._replace_contents(json.dumps(actors))
+        except OSError as error:
+            log(f"could not record the sessions of {self.path}: {error}")
+
+    def _replace_contents(self, text: str) -> None:
+        # Staged and renamed, so a concurrent reader never sees half a file.
+        staged = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        self.path.parent.mkdir(exist_ok=True)
+        staged.write_text(text, encoding="utf-8")
+        staged.replace(self.path)
+
+
+def sessions_of_this_process() -> ProcessSessions | None:
+    """This Claude process's session record, or None outside Claude Code or a repository."""
+    process_id = os.environ.get("CLAUDE_PID", "")
+    # The id becomes a file name, so anything but digits is no process id.
+    common = git_common_dir() if process_id.isdigit() else None
+    if common is None:
+        return None
+    return ProcessSessions(common / PROCESS_SESSIONS_DIRECTORY / process_id)
+
+
+def git_common_dir() -> Path | None:
+    completed = run_command(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if not completed or completed.returncode != 0 or not completed.stdout.strip():
+        return None
+    return Path(completed.stdout.strip())
 
 
 def git_user_name() -> str:
@@ -477,7 +564,17 @@ def claimant_for(payload: dict) -> Claimant:
     outrigger = OutriggerClaim(
         os.environ.get("BEADS_ACTOR", ""), os.environ.get("OUTRIGGER_BEAD_ID", "")
     )
-    return Claimant(actor, owner, outrigger)
+    return Claimant(actor, owner, outrigger, earlier_actors_of_this_process(actor))
+
+
+def earlier_actors_of_this_process(actor: str) -> frozenset[str]:
+    """The actors this Claude process ran tadw:implement under before, recording `actor` as one."""
+    sessions = sessions_of_this_process() if actor else None
+    if sessions is None:
+        return frozenset()
+    earlier = sessions.earlier_actors(actor)
+    sessions.remember(actor)
+    return earlier
 
 
 def output_for(payload: dict, bead: Bead, result: ClaimResult) -> dict | None:
@@ -518,7 +615,8 @@ def bead_candidates(text: str, branch: str, prefixes: Collection[str]) -> list[s
 def positional_segment(branch: str) -> str:
     """Segment two of outrigger/<short-id>/<slug>, verbatim, or ""."""
     segments = branch.split("/")
-    return segments[1] if len(segments) >= 3 else ""
+    # A <type>/<scope>/<slug> branch has a word here, and bd show matches a partial id.
+    return segments[1] if len(segments) >= 3 and segments[0] == "outrigger" else ""
 
 
 def with_hyphen_prefixes(tokens: Iterable[str]) -> list[str]:

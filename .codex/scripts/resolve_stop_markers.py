@@ -8,7 +8,7 @@ outcome, and removes the marker. SubagentStop runs it to find the accepted
 markers whose acceptance-verifier agent finished and wrote no report.
 
     python3 resolve_stop_markers.py stop <marker-dir> <git-dir> <qa-reports-dir> <now>
-        <head> <repo-root>
+        <head> <repo-root> [<report-minimums>]
     python3 resolve_stop_markers.py subagent-stop <marker-dir> <git-dir> <session>
 
 It prints one record per marker that needs an action, in marker order. A record
@@ -43,6 +43,14 @@ MINIMUM_VERSION and the one the run's descriptor mode selects, so a strict run
 refuses a version 2 report. A latest report of another run, written after the
 marker, is logged, and the marker stays pending for its own run's report.
 
+The optional <report-minimums> argument is the JSON object `tadw-hooks hook`
+reads from the project and clone report policies, such as
+{"quality-gates": 2, "acceptance": 3}. It can raise a kind's minimum, never
+lower it. Text that is not such an object is a policy nobody could read, so a
+validated marker then stays pending and earns no label. A report whose
+`version` is anything but the integer 1 or 2 goes to the validator, which
+refuses a format it does not know, so no legacy parser can pass it.
+
 Every fact arrives as an argument (ADR 0011): it runs no git and no bd, and the
 tracker writes stay in the label script. Each report's rules come from
 bead_label_reports.py beside it. Stdlib only, and Python 3.9, since
@@ -56,7 +64,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 
@@ -75,10 +83,10 @@ LOG = "log"
 
 # The marker's third line names the skill, and the skill picks the report
 # format. Anything unrecognized is a /qa marker, which is what every marker
-# meant before that line was used.
+# meant before that line was used. The implement skill keeps the "build" format
+# name, so its marker still reads build-report.json.
 FORMAT_OF_SKILL = {
-    "feature-development": "build",
-    "tadw:feature-development": "build",
+    "tadw:implement": "build",
     "quality-gates": "quality-gates",
     "tadw:quality-gates": "quality-gates",
     "verify-acceptance": "acceptance",
@@ -114,6 +122,8 @@ DESCRIPTOR = "invocation.json"
 # The fields only a version 3 report has. A report with any of them is
 # validated, so a version 3 report cannot reach a legacy count parser.
 VERSION_3_FIELDS = ("run_id", "kind", "producer", "expected", "evidence")
+# The report versions the legacy parsers read, under the legacy minimum alone.
+LEGACY_VERSIONS = (1, 2)
 
 # The lowest report version Stop accepts as success. The preparation release
 # reads version 2; the strict release (tadw-31au) raises it. A descriptor can
@@ -146,6 +156,8 @@ class Places:
     now: int
     head: str = ""
     repo_root: Path | None = None
+    report_minimums: dict[str, int] = field(default_factory=dict)
+    policy_readable: bool = True
 
 
 @dataclass(frozen=True)
@@ -381,6 +393,8 @@ def judge(marker: Marker, report: Path, places: Places) -> Decision:
     """A validated format goes to its validator unless its legacy parser still owns the report."""
     if marker.report_format not in VALIDATOR_OF_FORMAT:
         return judge_report(marker, report)
+    if not places.policy_readable:
+        return leave_for_readable_policy(marker, report)
     run = RunFacts.read(marker, places)
     if needs_validator(report, run.minimum_version):
         return judge_validated(marker, report, places, run)
@@ -431,6 +445,18 @@ def leave_for_own_report(marker: Marker, report: Path, named: str) -> Decision:
     )
 
 
+def leave_for_readable_policy(marker: Marker, report: Path) -> Decision:
+    """No minimum is known, so no report can prove success; the marker waits for a repair."""
+    return Decision(
+        LOG,
+        marker,
+        remove=False,
+        message=f"the report policy cannot be read, so report {report} cannot earn a label; "
+        "run tadw-hooks doctor",
+        outcome=f"left {marker.label} pending, the report policy cannot be read",
+    )
+
+
 def judge_report(marker: Marker, report: Path) -> Decision:
     verdict = reports.PARSERS[marker.report_format](report)
     if verdict.passed:
@@ -455,13 +481,18 @@ class RunFacts:
     @classmethod
     def read(cls, marker: Marker, places: Places) -> RunFacts:
         """A legacy marker, or a run with no descriptor, has no expected inputs to match."""
-        descriptor = None
-        if marker.run_id:
-            path = places.git_dir / RUNS_DIRECTORY / marker.run_id / DESCRIPTOR
-            descriptor = reports.read_json_object(path)
+        descriptor = read_descriptor(marker, places)
+        policy = places.report_minimums.get(marker.report_format, MINIMUM_VERSION)
         if descriptor is None:
-            return cls(None, MINIMUM_VERSION)
-        return cls(descriptor.get("expected"), minimum_of(descriptor.get("mode")))
+            return cls(None, policy)
+        return cls(descriptor.get("expected"), max(policy, minimum_of(descriptor.get("mode"))))
+
+
+def read_descriptor(marker: Marker, places: Places) -> dict | None:
+    if not marker.run_id:
+        return None
+    path = places.git_dir / RUNS_DIRECTORY / marker.run_id / DESCRIPTOR
+    return reports.read_json_object(path)
 
 
 def minimum_of(mode: object) -> int:
@@ -475,12 +506,20 @@ def needs_validator(report: Path, minimum_version: int) -> bool:
 
     Text that is not a JSON object goes to the validator too, which refuses it
     with the manifest's reason, as the legacy parser refused it with its own.
+    So does a report that names any version the legacy parsers do not read:
+    version 3, or a format no reader supports, which the validator refuses as
+    invalid. Plugin 2.7.1 wrote quality-gates reports at version 1, and the
+    legacy parser still reads them.
     """
     fields = reports.read_json_object(report)
     if fields is None or minimum_version > MINIMUM_VERSION:
         return True
-    named_version_3 = fields.get("version") == STRICT_MINIMUM
-    return named_version_3 or any(field in fields for field in VERSION_3_FIELDS)
+    names_other_version = "version" in fields and not is_legacy_version(fields["version"])
+    return names_other_version or any(name in fields for name in VERSION_3_FIELDS)
+
+
+def is_legacy_version(value: object) -> bool:
+    return type(value) is int and value in LEGACY_VERSIONS
 
 
 def judge_validated(marker: Marker, report: Path, places: Places, run: RunFacts) -> Decision:
@@ -738,7 +777,7 @@ def read_marker_text(path: Path) -> str:
 
 USAGE = (
     "usage: resolve_stop_markers.py stop <marker-dir> <git-dir> <qa-reports-dir> <now> "
-    "<head> <repo-root>\n"
+    "<head> <repo-root> [<report-minimums>]\n"
     "       resolve_stop_markers.py subagent-stop <marker-dir> <git-dir> <session> [<bead>]"
 )
 
@@ -753,8 +792,17 @@ def main(argv: list[str]) -> int:
 
 
 def parse(argv: list[str]) -> Iterable[Decision] | None:
-    if len(argv) == 7 and argv[0] == "stop" and DIGITS.fullmatch(argv[4]):
-        places = Places(Path(argv[2]), Path(argv[3]), int(argv[4]), argv[5], Path(argv[6]))
+    if len(argv) in (7, 8) and argv[0] == "stop" and DIGITS.fullmatch(argv[4]):
+        minimums = parse_report_minimums(argv[7]) if len(argv) == 8 else {}
+        places = Places(
+            Path(argv[2]),
+            Path(argv[3]),
+            int(argv[4]),
+            argv[5],
+            Path(argv[6]),
+            minimums or {},
+            policy_readable=minimums is not None,
+        )
         return decide_stop(Path(argv[1]), places)
     if len(argv) in (4, 5) and argv[0] == "subagent-stop":
         places = Places(Path(argv[2]), Path(), 0)
@@ -762,9 +810,22 @@ def parse(argv: list[str]) -> Iterable[Decision] | None:
     return None
 
 
+def parse_report_minimums(text: str) -> dict[str, int] | None:
+    """Each validated format's minimum, or None for text that names no minimum clearly."""
+    minimums = reports.decode_json(text)
+    if not isinstance(minimums, dict) or not set(minimums) <= set(VALIDATOR_OF_FORMAT):
+        return None
+    clear = all(is_report_minimum(value) for value in minimums.values())
+    return minimums if clear else None
+
+
+def is_report_minimum(value: object) -> bool:
+    return type(value) is int and value in (MINIMUM_VERSION, STRICT_MINIMUM)
+
+
 def write_records(decisions: Iterable[Decision], stream) -> None:  # noqa: ANN001, a binary stream
     for decision in decisions:
-        record = b"".join(encode(field) + b"\0" for field in decision.fields)
+        record = b"".join(encode(value) + b"\0" for value in decision.fields)
         stream.write(record)
         stream.flush()
 

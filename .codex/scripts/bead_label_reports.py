@@ -5,7 +5,7 @@ resolve_stop_markers.py finds the report a pending marker waits for, then asks
 this module what the report adds up to. Four legacy formats, one
 parser each (ADR 0011 keeps them separate):
 
-    build           <git-dir>/build-report.json, written by /build
+    build           <git-dir>/build-report.json, written by tadw:implement
     quality-gates   <git-dir>/quality-gates-report.json, version 2
     acceptance      <git-dir>/acceptance-report.json, version 2
     qa              .gstack/qa-reports/qa-report-*.md, written by /qa
@@ -94,8 +94,8 @@ class CountedFormat:
 # build-report.json
 # ---------------------------------------------------------------------
 
-# /build reports what it counted, and these rules decide what that means. A
-# model that writes "verdict": "PASS" beside a failing test would otherwise
+# tadw:implement reports what it counted, and these rules decide what that means.
+# A model that writes "verdict": "PASS" beside a failing test would otherwise
 # label its own work.
 BUILD = CountedFormat(
     name="build report",
@@ -194,7 +194,11 @@ ACCEPTANCE = CountedFormat(
 
 
 def acceptance_report_passes(path: Path) -> Decision:
-    return ACCEPTANCE.judge(path, read_json_object(path) or {})
+    """A null `bead` is a bead-free run, and a marker's bead must not take its result."""
+    report = read_json_object(path) or {}
+    if "bead" in report and report["bead"] is None:
+        return refuse(f"acceptance report {path} records no bead; not labeling")
+    return ACCEPTANCE.judge(path, report)
 
 
 # ---------------------------------------------------------------------
