@@ -54,6 +54,10 @@ open ~/Dev/scripts/dev-envs/alfred/dev-environments.alfredworkflow
 - **find_duplicate_markdown_files.py** - Finds duplicate markdown files using SHA256 fingerprinting, outputs to SQLite database
 - **find_replace_frontmatter_attribute.rb** - Bulk rename YAML frontmatter attributes across markdown files (creates `.bak` backups)
 
+### Plugin Utilities
+
+- **plugin_status.py** - For each Claude/Codex plugin repository in `~/Dev`, shows the latest git tag, the commits since that tag, and the versions Claude and Codex have installed. Run it with the `plugin-status` fish function; `--fetch` updates from origin first
+
 ### Docker/GitHub Utilities
 
 - **docker-ghcr-login.sh** - GitHub Container Registry authentication
