@@ -42,7 +42,7 @@ class Release:
 
 @dataclass(frozen=True)
 class Host:
-    """A Claude Code profile or Codex, with the plugin versions it has installed."""
+    """Claude Code or Codex, with the plugin versions it has installed."""
 
     label: str
     versions: InstalledVersions
@@ -64,7 +64,7 @@ def main() -> int:
         return 1
 
     try:
-        hosts = [*claude_hosts(Path.home()), codex_host(codex_home())]
+        hosts = [claude_host(Path.home() / ".claude-personal"), codex_host(codex_home())]
     except PluginStatusError as error:
         print(error, file=sys.stderr)
         return 1
@@ -193,23 +193,15 @@ def run_git(repository: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def claude_hosts(home: Path) -> list[Host]:
-    """Return one host per Claude config directory: ~/.claude, ~/.claude-personal, and so on."""
-    records = sorted(home.glob(".claude*/plugins/installed_plugins.json"))
-    return [Host(claude_label(record.parents[1]), claude_versions(record)) for record in records]
-
-
-def claude_label(config_dir: Path) -> str:
-    profile = config_dir.name.removeprefix(".claude").removeprefix("-")
-    return f"CLAUDE ({profile or 'work'})"
-
-
-def claude_versions(record: Path) -> InstalledVersions:
+def claude_host(config_dir: Path) -> Host:
+    record = config_dir / "plugins" / "installed_plugins.json"
     versions: InstalledVersions = {}
-    for plugin_id, installs in read_json(record).get("plugins", {}).items():
+    for plugin_id, installs in (
+        read_json(record).get("plugins", {}).items() if record.is_file() else ()
+    ):
         name = plugin_id.partition("@")[0]
         versions.setdefault(name, set()).update(install["version"] for install in installs)
-    return versions
+    return Host("CLAUDE (personal)", versions)
 
 
 def codex_home() -> Path:
