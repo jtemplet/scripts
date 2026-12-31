@@ -25,8 +25,14 @@ NOT_INSTALLED = "-"
 
 BOLD, GREEN, YELLOW, RESET = "\033[1m", "\033[32m", "\033[33m", "\033[0m"
 
+VERSION = re.compile(
+    r"v?(\d+)\.(\d+)\.(\d+)(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
+)
+
 type GitRunner = Callable[..., str]
 type InstalledVersions = dict[str, set[str]]
+type PrereleasePart = tuple[bool, int, str]
+type VersionKey = tuple[tuple[int, ...], bool, tuple[PrereleasePart, ...]]
 
 
 class PluginStatusError(Exception):
@@ -48,13 +54,20 @@ class Host:
     versions: InstalledVersions
 
     def versions_of(self, plugin: str) -> list[str]:
-        return sorted(self.versions.get(plugin, ()), key=version_key)
+        return sorted(self.versions.get(plugin, ()), key=version_sort_key)
 
     def is_behind(self, release: Release) -> bool:
+        latest = version_key(release.latest_tag or "")
+        if latest is None:
+            return False
+        keys = map(version_key, self.versions_of(release.name))
+        return any(key is not None and key < latest for key in keys)
+
+    def has_unorderable_version(self, release: Release) -> bool:
+        """Say whether an installed version, such as a commit hash, cannot be compared to a tag."""
         if release.latest_tag is None:
             return False
-        latest = version_key(release.latest_tag)
-        return any(version_key(version) < latest for version in self.versions_of(release.name))
+        return any(version_key(version) is None for version in self.versions_of(release.name))
 
 
 def main() -> int:
@@ -144,9 +157,13 @@ def read_releases(repositories: list[Path]) -> tuple[list[Release], list[str]]:
 
 def read_release(repository: Path, git: GitRunner) -> Release:
     name = plugin_name(repository)
-    # Version order, not date or text order, so v0.10.0 sorts above v0.9.0.
-    tags = git(repository, "tag", "--list", "v*", "--sort=-v:refname").splitlines()
-    latest_tag = tags[0] if tags else None
+    # Ordered here, not by `git tag --sort`, which puts v1.0.0-rc.1 above v1.0.0.
+    tags = [
+        tag
+        for tag in git(repository, "tag", "--list", "v*").splitlines()
+        if version_key(tag) is not None
+    ]
+    latest_tag = max(tags, key=version_sort_key, default=None)
     excluded = [f"^refs/tags/{latest_tag}"] if latest_tag else []
     count = git(repository, "rev-list", "--count", *release_refs(repository, git), *excluded)
     return Release(name, latest_tag, int(count))
@@ -196,12 +213,32 @@ def run_git(repository: Path, *args: str) -> str:
 def claude_host(config_dir: Path) -> Host:
     record = config_dir / "plugins" / "installed_plugins.json"
     versions: InstalledVersions = {}
-    for plugin_id, installs in (
-        read_json(record).get("plugins", {}).items() if record.is_file() else ()
-    ):
+    for plugin_id, installs in claude_installs(record).items():
         name = plugin_id.partition("@")[0]
-        versions.setdefault(name, set()).update(install["version"] for install in installs)
+        versions.setdefault(name, set()).update(claude_install_versions(plugin_id, installs))
     return Host("CLAUDE (personal)", versions)
+
+
+def claude_installs(record: Path) -> dict:
+    if not record.is_file():
+        return {}
+    installs = read_json(record).get("plugins", {})
+    if not isinstance(installs, dict):
+        raise PluginStatusError(f'Could not read {record}: "plugins" is not a JSON object')
+    return installs
+
+
+def claude_install_versions(plugin_id: str, installs: object) -> set[str]:
+    if not isinstance(installs, list):
+        raise PluginStatusError(f"The install record of {plugin_id} is not a list of installs")
+    return {claude_install_version(plugin_id, install) for install in installs}
+
+
+def claude_install_version(plugin_id: str, install: object) -> str:
+    version = install.get("version") if isinstance(install, dict) else None
+    if not isinstance(version, str) or not version:
+        raise PluginStatusError(f"An install of {plugin_id} has no version in its install record")
+    return version
 
 
 def codex_home() -> Path:
@@ -217,15 +254,18 @@ def codex_host(home: Path) -> Host:
         cache = home / "plugins" / "cache" / marketplace / name
         cached = [path.name for path in cache.glob("[!.]*") if path.is_dir()]
         if cached:
-            versions.setdefault(name, set()).add(max(cached, key=version_key))
+            versions.setdefault(name, set()).add(max(cached, key=version_sort_key))
     return Host("CODEX", versions)
 
 
 def read_json(path: Path) -> dict:
     try:
-        return json.loads(path.read_text())
+        content = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise PluginStatusError(f"Could not read {path}: {error}") from error
+    if not isinstance(content, dict):
+        raise PluginStatusError(f"Could not read {path}: it does not hold a JSON object")
+    return content
 
 
 def read_toml(path: Path) -> dict:
@@ -235,10 +275,30 @@ def read_toml(path: Path) -> dict:
         raise PluginStatusError(f"Could not read {path}: {error}") from error
 
 
-def version_key(version: str) -> tuple[int, ...]:
-    """Order MAJOR.MINOR.PATCH versions. Anything else, such as a commit hash, sorts lowest."""
-    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version)
-    return tuple(int(part) for part in match.groups()) if match else ()
+def version_sort_key(version: str) -> tuple[bool, VersionKey | tuple[()]]:
+    """Order any version text. Text that version_key cannot order, such as a hash, sorts lowest."""
+    key = version_key(version)
+    return (key is not None, key or ())
+
+
+def version_key(version: str) -> VersionKey | None:
+    """Order MAJOR.MINOR.PATCH versions as Semantic Versioning does, or return None for other text.
+
+    A pre-release such as 1.0.0-rc.1 orders below 1.0.0. Build metadata after "+" is ignored.
+    """
+    match = VERSION.fullmatch(version)
+    if not match:
+        return None
+    core = tuple(int(part) for part in match.group(1, 2, 3))
+    prerelease = match["prerelease"]
+    if prerelease is None:
+        return (core, True, ())
+    return (core, False, tuple(map(prerelease_part_key, prerelease.split("."))))
+
+
+def prerelease_part_key(part: str) -> PrereleasePart:
+    """Order one dot-separated pre-release part: a number sorts below text, as in rc.2 < rc.beta."""
+    return (False, int(part), "") if part.isdigit() else (True, 0, part)
 
 
 def print_report(releases: list[Release], hosts: list[Host], *, use_color: bool) -> None:
@@ -262,6 +322,7 @@ def report_cells(release: Release, hosts: list[Host]) -> list[str]:
     installed = [", ".join(host.versions_of(release.name)) or NOT_INSTALLED for host in hosts]
     to_do = ["publish"] if release.unpublished_commits else []
     to_do += [f"update {host.label}" for host in hosts if host.is_behind(release)]
+    to_do += [f"check {host.label}" for host in hosts if host.has_unorderable_version(release)]
     return [
         release.name,
         release.latest_tag or "none",
